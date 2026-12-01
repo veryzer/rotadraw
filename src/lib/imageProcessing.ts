@@ -24,7 +24,7 @@ export function loadImage(source: File | Blob | string): Promise<HTMLImageElemen
 /** Draw image to canvas at max dimension, return ImageData. */
 export function imageToImageData(
   img: HTMLImageElement,
-  maxSize = 256,
+  maxSize = 480,
 ): { canvas: HTMLCanvasElement; data: ImageData } {
   const scale = Math.min(1, maxSize / Math.max(img.width, img.height))
   const w = Math.max(1, Math.round(img.width * scale))
@@ -33,8 +33,346 @@ export function imageToImageData(
   canvas.width = w
   canvas.height = h
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+  // Soften pixel stairs before thresholding so parts read as smooth shapes
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(img, 0, 0, w, h)
   return { canvas, data: ctx.getImageData(0, 0, w, h) }
+}
+
+/** Morphological close (dilate then erode) to round blocky silhouettes. */
+export function morphClose(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  radius = 2,
+): Uint8Array {
+  const dilate = morphDilate(mask, width, height, radius)
+  return morphErode(dilate, width, height, radius)
+}
+
+function morphDilate(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  radius: number,
+): Uint8Array {
+  const out = new Uint8Array(mask.length)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let on = 0
+      for (let dy = -radius; dy <= radius && !on; dy++) {
+        for (let dx = -radius; dx <= radius; dx++) {
+          if (dx * dx + dy * dy > radius * radius) continue
+          const nx = x + dx
+          const ny = y + dy
+          if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue
+          if (mask[ny * width + nx]) {
+            on = 1
+            break
+          }
+        }
+      }
+      out[y * width + x] = on
+    }
+  }
+  return out
+}
+
+function morphErode(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  radius: number,
+): Uint8Array {
+  const out = new Uint8Array(mask.length)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let on = 1
+      for (let dy = -radius; dy <= radius && on; dy++) {
+        for (let dx = -radius; dx <= radius; dx++) {
+          if (dx * dx + dy * dy > radius * radius) continue
+          const nx = x + dx
+          const ny = y + dy
+          if (nx < 0 || ny < 0 || nx >= width || ny >= height || !mask[ny * width + nx]) {
+            on = 0
+            break
+          }
+        }
+      }
+      out[y * width + x] = on
+    }
+  }
+  return out
+}
+
+/** Chaikin corner-cutting for smooth closed contours. */
+export function chaikinSmooth(contour: Contour, iterations = 3): Contour {
+  if (contour.length < 3) return contour
+  let pts = contour
+  for (let it = 0; it < iterations; it++) {
+    const next: Point[] = []
+    const m = pts.length
+    for (let i = 0; i < m; i++) {
+      const p0 = pts[i]
+      const p1 = pts[(i + 1) % m]
+      next.push({
+        x: 0.75 * p0.x + 0.25 * p1.x,
+        y: 0.75 * p0.y + 0.25 * p1.y,
+      })
+      next.push({
+        x: 0.25 * p0.x + 0.75 * p1.x,
+        y: 0.25 * p0.y + 0.75 * p1.y,
+      })
+    }
+    pts = next
+  }
+  return pts
+}
+
+type InkPixel = { x: number; y: number; i: number }
+
+/**
+ * Split a binary silhouette into `n` filled shaped parts (hand / forearm / hair
+ * style regions), not outline scraps. Uses connected components when they
+ * already separate the drawing; otherwise clusters ink pixels spatially.
+ */
+export function segmentMaskIntoParts(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  n: number,
+): Uint8Array[] {
+  const parts = Math.max(1, Math.floor(n))
+  const ink: InkPixel[] = []
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      if (mask[i]) ink.push({ x, y, i })
+    }
+  }
+  if (ink.length === 0) return []
+
+  const labels = labelConnectedComponents(mask, width, height)
+  const compCounts = new Map<number, number>()
+  for (let i = 0; i < labels.length; i++) {
+    const id = labels[i]
+    if (id > 0) compCounts.set(id, (compCounts.get(id) ?? 0) + 1)
+  }
+  const compIds = [...compCounts.keys()].sort(
+    (a, b) => (compCounts.get(b) ?? 0) - (compCounts.get(a) ?? 0),
+  )
+
+  let assignment: Int16Array
+
+  if (compIds.length >= 2 && compIds.length <= parts * 2) {
+    // Start from natural blobs, then split/merge toward exactly `parts`
+    assignment = new Int16Array(ink.length)
+    const idToIndex = new Map(compIds.map((id, idx) => [id, idx]))
+    for (let p = 0; p < ink.length; p++) {
+      assignment[p] = idToIndex.get(labels[ink[p].i]) ?? 0
+    }
+    // Merge extras into nearest centroid
+    while (new Set(assignment).size > parts) {
+      const centroids = clusterCentroids(ink, assignment)
+      const sizes = clusterSizes(assignment)
+      let smallest = -1
+      let smallestSize = Infinity
+      for (const [id, size] of sizes) {
+        if (size < smallestSize) {
+          smallestSize = size
+          smallest = id
+        }
+      }
+      let best = -1
+      let bestDist = Infinity
+      const sc = centroids.get(smallest)!
+      for (const [id, c] of centroids) {
+        if (id === smallest) continue
+        const d = (c.x - sc.x) ** 2 + (c.y - sc.y) ** 2
+        if (d < bestDist) {
+          bestDist = d
+          best = id
+        }
+      }
+      for (let p = 0; p < assignment.length; p++) {
+        if (assignment[p] === smallest) assignment[p] = best
+      }
+    }
+    // Split largest clusters until we reach `parts`
+    while (new Set(assignment).size < parts) {
+      const sizes = clusterSizes(assignment)
+      let largest = -1
+      let largestSize = -1
+      for (const [id, size] of sizes) {
+        if (size > largestSize) {
+          largestSize = size
+          largest = id
+        }
+      }
+      if (largestSize < 8) break
+      const members = ink.filter((_, p) => assignment[p] === largest)
+      const split = kMeans2(members)
+      const newId = Math.max(...assignment) + 1
+      let mi = 0
+      for (let p = 0; p < assignment.length; p++) {
+        if (assignment[p] !== largest) continue
+        if (split[mi++] === 1) assignment[p] = newId
+      }
+    }
+  } else {
+    assignment = kMeans(ink, parts)
+  }
+
+  // Remap labels to 0..parts-1 sorted by angle from image center (stable notch order)
+  const centroids = clusterCentroids(ink, assignment)
+  const cx = width / 2
+  const cy = height / 2
+  const ordered = [...centroids.entries()].sort((a, b) => {
+    const aa = Math.atan2(a[1].y - cy, a[1].x - cx)
+    const bb = Math.atan2(b[1].y - cy, b[1].x - cx)
+    return aa - bb
+  })
+  const remap = new Map(ordered.map(([id], idx) => [id, idx]))
+
+  const out: Uint8Array[] = Array.from({ length: parts }, () => new Uint8Array(mask.length))
+  for (let p = 0; p < ink.length; p++) {
+    const dest = remap.get(assignment[p])
+    if (dest == null || dest >= parts) continue
+    out[dest][ink[p].i] = 1
+  }
+  return out.filter((m) => m.some((v) => v === 1))
+}
+
+function labelConnectedComponents(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+): Int32Array {
+  const labels = new Int32Array(mask.length)
+  let next = 1
+  const qx: number[] = []
+  const qy: number[] = []
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const start = y * width + x
+      if (!mask[start] || labels[start]) continue
+      const id = next++
+      qx.length = 0
+      qy.length = 0
+      qx.push(x)
+      qy.push(y)
+      labels[start] = id
+      while (qx.length) {
+        const cx = qx.pop()!
+        const cy = qy.pop()!
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (!dx && !dy) continue
+            const nx = cx + dx
+            const ny = cy + dy
+            if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue
+            const ni = ny * width + nx
+            if (!mask[ni] || labels[ni]) continue
+            labels[ni] = id
+            qx.push(nx)
+            qy.push(ny)
+          }
+        }
+      }
+    }
+  }
+  return labels
+}
+
+function clusterCentroids(
+  ink: InkPixel[],
+  assignment: ArrayLike<number>,
+): Map<number, { x: number; y: number }> {
+  const sum = new Map<number, { x: number; y: number; n: number }>()
+  for (let i = 0; i < ink.length; i++) {
+    const id = assignment[i]
+    const s = sum.get(id) ?? { x: 0, y: 0, n: 0 }
+    s.x += ink[i].x
+    s.y += ink[i].y
+    s.n++
+    sum.set(id, s)
+  }
+  const out = new Map<number, { x: number; y: number }>()
+  for (const [id, s] of sum) {
+    out.set(id, { x: s.x / s.n, y: s.y / s.n })
+  }
+  return out
+}
+
+function clusterSizes(assignment: ArrayLike<number>): Map<number, number> {
+  const sizes = new Map<number, number>()
+  for (let i = 0; i < assignment.length; i++) {
+    sizes.set(assignment[i], (sizes.get(assignment[i]) ?? 0) + 1)
+  }
+  return sizes
+}
+
+function kMeans(ink: InkPixel[], k: number, iterations = 12): Int16Array {
+  const assignment = new Int16Array(ink.length)
+  if (ink.length === 0) return assignment
+  const kk = Math.min(k, ink.length)
+  const centroids: { x: number; y: number }[] = []
+  // Spread initial seeds by index stride
+  for (let i = 0; i < kk; i++) {
+    const p = ink[Math.floor((i * ink.length) / kk)]
+    centroids.push({ x: p.x, y: p.y })
+  }
+  for (let it = 0; it < iterations; it++) {
+    for (let i = 0; i < ink.length; i++) {
+      let best = 0
+      let bestD = Infinity
+      for (let c = 0; c < centroids.length; c++) {
+        const d =
+          (ink[i].x - centroids[c].x) ** 2 + (ink[i].y - centroids[c].y) ** 2
+        if (d < bestD) {
+          bestD = d
+          best = c
+        }
+      }
+      assignment[i] = best
+    }
+    const sums = centroids.map(() => ({ x: 0, y: 0, n: 0 }))
+    for (let i = 0; i < ink.length; i++) {
+      const c = assignment[i]
+      sums[c].x += ink[i].x
+      sums[c].y += ink[i].y
+      sums[c].n++
+    }
+    for (let c = 0; c < centroids.length; c++) {
+      if (sums[c].n === 0) continue
+      centroids[c].x = sums[c].x / sums[c].n
+      centroids[c].y = sums[c].y / sums[c].n
+    }
+  }
+  return assignment
+}
+
+function kMeans2(members: InkPixel[]): Int16Array {
+  return kMeans(members, 2)
+}
+
+/**
+ * Extract smoothed outer contours for each filled part mask.
+ */
+export function extractPartContours(
+  partMasks: Uint8Array[],
+  width: number,
+  height: number,
+): Contour[][] {
+  return partMasks.map((part) => {
+    const closed = morphClose(part, width, height, 1)
+    const raw = extractContours(closed, width, height, 6)
+    return raw
+      .slice(0, 3) // keep main outer + a couple of holes/details max
+      .map((c) => simplifyContour(chaikinSmooth(c, 3), 0.85))
+      .filter((c) => c.length >= 4)
+  })
 }
 
 /** Apply contrast + threshold → binary mask (1 = ink/shape, 0 = empty). */

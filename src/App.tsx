@@ -8,14 +8,17 @@ import {
   type DragEvent,
 } from 'react'
 import './App.css'
-import { buildDiskSvg, silhouetteSvg } from './lib/diskGeometry'
+import { buildDiskSvgFromParts, silhouetteSvg } from './lib/diskGeometry'
 import { downloadPdf, downloadSvg } from './lib/export'
 import { embeddableSvg } from './lib/svgEmbed'
 import {
   extractContours,
+  extractPartContours,
   imageToImageData,
   loadImage,
   maskToCanvas,
+  morphClose,
+  segmentMaskIntoParts,
   toBinaryMask,
   type Contour,
   type ProcessOptions,
@@ -161,11 +164,14 @@ export default function App() {
 
   const processImage = useCallback(
     async (img: HTMLImageElement, options: ProcessOptions, stepCount: number) => {
-      const { data } = imageToImageData(img, 220)
-      const mask = toBinaryMask(data, options)
+      const { data } = imageToImageData(img, 480)
+      const rawMask = toBinaryMask(data, options)
+      const mask = morphClose(rawMask, data.width, data.height, 2)
       const maskCanvas = maskToCanvas(mask, data.width, data.height)
       const contours = extractContours(mask, data.width, data.height, 10)
-      const diskSvg = buildDiskSvg(contours, {
+      const partMasks = segmentMaskIntoParts(mask, data.width, data.height, stepCount)
+      const partContours = extractPartContours(partMasks, data.width, data.height)
+      const diskSvg = buildDiskSvgFromParts(partContours, {
         steps: stepCount,
         label: 'ROTADRAW',
       })
@@ -294,11 +300,11 @@ export default function App() {
         <section className="hero" aria-labelledby="hero-title">
           <div className="hero-copy">
             <p className="brand">Rotadraw</p>
-            <h1 id="hero-title">Pixel art, split into a Rotadraw disk.</h1>
+            <h1 id="hero-title">A drawing, split into a Rotadraw disk.</h1>
             <p className="lede">
-              Drop a high-contrast drawing. We break it into separate numbered cut-outs on a
-              pin-centered disk — align each rim notch, trace the matching part, and the full
-              image locks into place.
+              Drop a high-contrast image. We carve it into separate shaped parts — a hand, a
+              forearm, a hair mass — numbered on a pin-centered disk. Align each rim notch,
+              trace the matching cut-out, and the full picture locks into place.
             </p>
 
             <div
@@ -321,7 +327,7 @@ export default function App() {
               />
               <label htmlFor={inputId} className="drop-cta">
                 <span className="drop-cta-label">Drop image or browse</span>
-                <span className="drop-cta-hint">PNG · JPG · WebP — crisp silhouettes work best</span>
+                <span className="drop-cta-hint">PNG · JPG · WebP — clear shapes with distinct parts work best</span>
               </label>
             </div>
 
@@ -445,8 +451,9 @@ export default function App() {
                 </label>
                 {processed && (
                   <p className="contour-meta">
-                    {processed.contours.length} contour
-                    {processed.contours.length === 1 ? '' : 's'} traced
+                    {steps} shaped part{steps === 1 ? '' : 's'} ·{' '}
+                    {processed.contours.length} outline
+                    {processed.contours.length === 1 ? '' : 's'}
                     {busy ? ' · updating…' : ''}
                   </p>
                 )}
