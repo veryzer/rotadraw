@@ -8,14 +8,17 @@ import {
   type DragEvent,
 } from 'react'
 import './App.css'
-import { buildDiskSvg, silhouetteSvg } from './lib/diskGeometry'
+import { buildDiskSvgFromParts, silhouetteSvg } from './lib/diskGeometry'
 import { downloadPdf, downloadSvg } from './lib/export'
 import { embeddableSvg } from './lib/svgEmbed'
 import {
   extractContours,
+  extractPartContours,
   imageToImageData,
   loadImage,
   maskToCanvas,
+  morphClose,
+  segmentMaskIntoParts,
   toBinaryMask,
   type Contour,
   type ProcessOptions,
@@ -40,7 +43,17 @@ const INITIAL: ProcessOptions = {
 }
 
 function DemoDisk({ spinning }: { spinning: boolean }) {
-  // Decorative placeholder disk for the hero before upload
+  // Placeholder: separate numbered parts, not repeated copies of one shape
+  const parts = [
+    'M-18,-6 L18,-6 L18,6 L-18,6 Z',
+    'M-14,-14 L14,-14 L4,14 L-4,14 Z',
+    'M0,-16 L12,10 L-12,10 Z',
+    'M-16,0 Q0,-18 16,0 Q0,18 -16,0 Z',
+    'M-10,-12 L10,-12 L16,0 L10,12 L-10,12 L-16,0 Z',
+    'M-18,-4 L0,-14 L18,-4 L10,14 L-10,14 Z',
+    'M-8,-16 L8,-16 L8,16 L-8,16 Z',
+    'M-14,-8 L14,-8 L8,12 L-8,12 Z',
+  ]
   return (
     <svg
       className={`demo-disk ${spinning ? 'is-spinning' : ''}`}
@@ -57,37 +70,62 @@ function DemoDisk({ spinning }: { spinning: boolean }) {
       <circle cx="200" cy="200" r="176" fill="url(#demoPlate)" stroke="#1a1814" strokeWidth="3" />
       <circle cx="200" cy="200" r="14" fill="#1a1814" />
       <circle cx="200" cy="200" r="24" fill="none" stroke="#1a1814" strokeWidth="1.5" opacity="0.4" />
-      {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => {
-        const a = (i / 8) * Math.PI * 2 - Math.PI / 2
-        const x = 200 + Math.cos(a) * 108
-        const y = 200 + Math.sin(a) * 108
+      {parts.map((d, i) => {
+        const a = (i / parts.length) * Math.PI * 2 - Math.PI / 2
+        const x = 200 + Math.cos(a) * 100
+        const y = 200 + Math.sin(a) * 100
         return (
           <g key={i} transform={`translate(${x} ${y}) rotate(${(a * 180) / Math.PI + 90})`}>
-            <path
-              d="M0,-22 L6,-6 L22,-6 L10,4 L14,20 L0,10 L-14,20 L-10,4 L-22,-6 L-6,-6 Z"
-              fill="#1a1814"
-            />
+            <path d={d} fill="#1a1814" opacity="0.9" />
+            <text
+              x="0"
+              y="1"
+              textAnchor="middle"
+              dominantBaseline="central"
+              fill="#f2ebe0"
+              fontFamily="ui-monospace, monospace"
+              fontSize="9"
+              fontWeight="700"
+            >
+              {i + 1}
+            </text>
           </g>
         )
       })}
-      {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => {
-        const a = (i / 8) * Math.PI * 2 - Math.PI / 2 + Math.PI / 8
+      {parts.map((_, i) => {
+        const a = (i / parts.length) * Math.PI * 2 - Math.PI / 2
         const x1 = 200 + Math.cos(a) * 158
         const y1 = 200 + Math.sin(a) * 158
         const x2 = 200 + Math.cos(a) * 170
         const y2 = 200 + Math.sin(a) * 170
+        const tx = 200 + Math.cos(a) * 148
+        const ty = 200 + Math.sin(a) * 148
         return (
-          <line
-            key={`t${i}`}
-            x1={x1}
-            y1={y1}
-            x2={x2}
-            y2={y2}
-            stroke="#1a1814"
-            strokeWidth="3"
-            strokeLinecap="round"
-            opacity="0.55"
-          />
+          <g key={`n${i}`}>
+            <line
+              x1={x1}
+              y1={y1}
+              x2={x2}
+              y2={y2}
+              stroke="#1a1814"
+              strokeWidth="3"
+              strokeLinecap="round"
+              opacity="0.7"
+            />
+            <text
+              x={tx}
+              y={ty}
+              textAnchor="middle"
+              dominantBaseline="central"
+              fill="#1a1814"
+              fillOpacity="0.55"
+              fontFamily="ui-monospace, monospace"
+              fontSize="8"
+              fontWeight="600"
+            >
+              {i + 1}
+            </text>
+          </g>
         )
       })}
       <text
@@ -118,20 +156,23 @@ export default function App() {
   const [sourceUrl, setSourceUrl] = useState<string | null>(null)
   const [imageEl, setImageEl] = useState<HTMLImageElement | null>(null)
   const [opts, setOpts] = useState<ProcessOptions>(INITIAL)
-  const [copies, setCopies] = useState(8)
+  const [steps, setSteps] = useState(8)
   const [processed, setProcessed] = useState<Processed | null>(null)
   const [reveal, setReveal] = useState(false)
   const [exporting, setExporting] = useState<'svg' | 'pdf' | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const processImage = useCallback(
-    async (img: HTMLImageElement, options: ProcessOptions, copyCount: number) => {
-      const { data } = imageToImageData(img, 220)
-      const mask = toBinaryMask(data, options)
+    async (img: HTMLImageElement, options: ProcessOptions, stepCount: number) => {
+      const { data } = imageToImageData(img, 480)
+      const rawMask = toBinaryMask(data, options)
+      const mask = morphClose(rawMask, data.width, data.height, 2)
       const maskCanvas = maskToCanvas(mask, data.width, data.height)
       const contours = extractContours(mask, data.width, data.height, 10)
-      const diskSvg = buildDiskSvg(contours, {
-        copies: copyCount,
+      const partMasks = segmentMaskIntoParts(mask, data.width, data.height, stepCount)
+      const partContours = extractPartContours(partMasks, data.width, data.height)
+      const diskSvg = buildDiskSvgFromParts(partContours, {
+        steps: stepCount,
         label: 'ROTADRAW',
       })
       const silSvg = silhouetteSvg(contours, data.width, data.height)
@@ -158,7 +199,7 @@ export default function App() {
       setBusy(true)
       setError(null)
       try {
-        await processImage(imageEl, opts, copies)
+        await processImage(imageEl, opts, steps)
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Processing failed')
       } finally {
@@ -168,7 +209,7 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [imageEl, opts, copies, processImage])
+  }, [imageEl, opts, steps, processImage])
 
   const ingestFile = useCallback(async (file: File) => {
     if (!file.type.startsWith('image/')) {
@@ -259,10 +300,11 @@ export default function App() {
         <section className="hero" aria-labelledby="hero-title">
           <div className="hero-copy">
             <p className="brand">Rotadraw</p>
-            <h1 id="hero-title">Pixel art, spun into a cut template.</h1>
+            <h1 id="hero-title">A drawing, split into a Rotadraw disk.</h1>
             <p className="lede">
-              Drop a high-contrast drawing. We carve it into a printable disk with a center pin
-              and radial cut-outs — ready to spin.
+              Drop a high-contrast image. We carve it into separate shaped parts — a hand, a
+              forearm, a hair mass — numbered on a pin-centered disk. Align each rim notch,
+              trace the matching cut-out, and the full picture locks into place.
             </p>
 
             <div
@@ -285,7 +327,7 @@ export default function App() {
               />
               <label htmlFor={inputId} className="drop-cta">
                 <span className="drop-cta-label">Drop image or browse</span>
-                <span className="drop-cta-hint">PNG · JPG · WebP — crisp silhouettes work best</span>
+                <span className="drop-cta-hint">PNG · JPG · WebP — clear shapes with distinct parts work best</span>
               </label>
             </div>
 
@@ -386,16 +428,16 @@ export default function App() {
                   <em>{opts.threshold}</em>
                 </label>
                 <label className="control">
-                  <span>Radial copies</span>
+                  <span>Steps (notches)</span>
                   <input
                     type="range"
                     min={4}
                     max={16}
                     step={1}
-                    value={copies}
-                    onChange={(e) => setCopies(Number(e.target.value))}
+                    value={steps}
+                    onChange={(e) => setSteps(Number(e.target.value))}
                   />
-                  <em>{copies}</em>
+                  <em>{steps}</em>
                 </label>
                 <label className="toggle">
                   <input
@@ -409,8 +451,9 @@ export default function App() {
                 </label>
                 {processed && (
                   <p className="contour-meta">
-                    {processed.contours.length} contour
-                    {processed.contours.length === 1 ? '' : 's'} traced
+                    {steps} shaped part{steps === 1 ? '' : 's'} ·{' '}
+                    {processed.contours.length} outline
+                    {processed.contours.length === 1 ? '' : 's'}
                     {busy ? ' · updating…' : ''}
                   </p>
                 )}
@@ -424,10 +467,11 @@ export default function App() {
           <section className="preview-section" aria-labelledby="preview-title">
             <div className="section-head">
               <p className="eyebrow">Preview</p>
-              <h2 id="preview-title">Your template disk</h2>
+              <h2 id="preview-title">Your Rotadraw disk</h2>
               <p className="section-lede">
-                Center hole for the pin. Shapes punched as cut-outs around the rim — print, cut,
-                spin.
+                Pin the center. Mark a reference on the paper. Align each numbered notch in turn
+                and trace only the cut-outs with that number — step by step until the full image
+                appears.
               </p>
             </div>
 

@@ -1,8 +1,8 @@
 # Rotadraw
 
-Turn a high-contrast pixel/raster drawing into a printable Rotadraw-style template disk (center pin hole + radial cut-outs). Pure client-side.
+Turn a high-contrast drawing into a printable **Rotadraw** disk: the image is split into separate **shaped parts** (hand, forearm, hair mass, …), numbered on the disk. Pin the center, align each rim notch with a paper reference mark, and trace the matching cut-out — rotating step-by-step until the full image locks into place. Pure client-side.
 
-**Live (GitHub Pages):** https://veryzer.github.io/rotadraw/ — after this repo’s Pages deploy is enabled and the workflow has succeeded.
+**Live (GitHub Pages):** https://veryzer.github.io/rotadraw/
 
 ## Develop
 

@@ -6,21 +6,20 @@ export type DiskOptions = {
   size: number
   /** Outer disk radius as fraction of half-size */
   outerRadius: number
-  /** Center pin hole radius */
+  /** Center pin hole radius as fraction of half-size */
   hubRadius: number
-  /** How many radial copies of the primary shape */
-  copies: number
-  /** Radial distance of shape centers from disk center (0–1 of outer radius) */
-  ringRadius: number
-  /** Max shape size relative to outer radius */
-  shapeScale: number
-  /** Include rim slot notches for pen guidance */
-  rimSlots: boolean
+  /**
+   * Number of rotation stops (notches). The drawing is split into this many
+   * separate shaped parts — one per step.
+   */
+  steps: number
+  /** Max artwork radius as fraction of outer radius */
+  drawingRadius: number
   /** Plate fill color */
   plateColor: string
   /** Cut-out / stroke color */
   cutColor: string
-  /** Optional label engraved near rim */
+  /** Optional label engraved near hub */
   label?: string
 }
 
@@ -28,34 +27,17 @@ export const DEFAULT_DISK: DiskOptions = {
   size: 800,
   outerRadius: 0.92,
   hubRadius: 0.055,
-  copies: 8,
-  ringRadius: 0.68,
-  shapeScale: 0.16,
-  rimSlots: true,
+  steps: 8,
+  drawingRadius: 0.72,
   plateColor: '#f2ebe0',
   cutColor: '#1a1814',
   label: 'ROTADRAW',
 }
 
-function transformContour(
-  contour: Contour,
-  cx: number,
-  cy: number,
-  scale: number,
-  angle: number,
-  ox: number,
-  oy: number,
-): Contour {
-  const cos = Math.cos(angle)
-  const sin = Math.sin(angle)
-  return contour.map((p) => {
-    const lx = (p.x - cx) * scale
-    const ly = (p.y - cy) * scale
-    // Rotate so "up" of shape points outward radially
-    const rx = lx * cos - ly * sin
-    const ry = lx * sin + ly * cos
-    return { x: ox + rx, y: oy + ry }
-  })
+export type DiskOptionsLegacy = DiskOptions & { copies?: number; slotWidth?: number }
+
+function fmt(n: number): string {
+  return n.toFixed(2)
 }
 
 function contourToPath(c: Contour, close = true): string {
@@ -68,11 +50,48 @@ function contourToPath(c: Contour, close = true): string {
   return d
 }
 
-function fmt(n: number): string {
-  return n.toFixed(2)
+function rotatePoint(
+  p: Point,
+  cx: number,
+  cy: number,
+  cos: number,
+  sin: number,
+): Point {
+  const lx = p.x - cx
+  const ly = p.y - cy
+  return {
+    x: cx + lx * cos - ly * sin,
+    y: cy + lx * sin + ly * cos,
+  }
 }
 
-/** Build concentric tick marks / decorative rings. */
+function rotateContour(contour: Contour, cx: number, cy: number, angle: number): Contour {
+  const cos = Math.cos(angle)
+  const sin = Math.sin(angle)
+  return contour.map((p) => rotatePoint(p, cx, cy, cos, sin))
+}
+
+/** Map source contours into a centered disk drawing circle (shared bbox). */
+export function fitContoursToDisk(
+  contours: Contour[],
+  cx: number,
+  cy: number,
+  maxRadius: number,
+  bounds?: ReturnType<typeof contourBounds>,
+): Contour[] {
+  const all = contours.flat()
+  if (all.length === 0) return []
+  const b = bounds ?? contourBounds(all)
+  const half = Math.max(b.w, b.h, 1) / 2
+  const scale = (maxRadius * 0.92) / half
+  return contours.map((c) =>
+    c.map((p) => ({
+      x: cx + (p.x - b.cx) * scale,
+      y: cy + (p.y - b.cy) * scale,
+    })),
+  )
+}
+
 function decorativeRings(
   cx: number,
   cy: number,
@@ -87,137 +106,99 @@ function decorativeRings(
   return rings.join('\n')
 }
 
-/** Thin radial index marks around the rim. */
-function rimIndexMarks(
+/** Numbered rim notches — align the paper reference mark with each number. */
+function numberedNotches(
   cx: number,
   cy: number,
   outerR: number,
-  count: number,
+  steps: number,
   cut: string,
 ): string {
   const parts: string[] = []
-  for (let i = 0; i < count; i++) {
-    const a = (i / count) * Math.PI * 2 - Math.PI / 2
-    const x1 = cx + Math.cos(a) * (outerR - 10)
-    const y1 = cy + Math.sin(a) * (outerR - 10)
+  for (let k = 0; k < steps; k++) {
+    const a = -Math.PI / 2 + (k / steps) * Math.PI * 2
+    const x1 = cx + Math.cos(a) * (outerR - 16)
+    const y1 = cy + Math.sin(a) * (outerR - 16)
     const x2 = cx + Math.cos(a) * (outerR - 2)
     const y2 = cy + Math.sin(a) * (outerR - 2)
     parts.push(
-      `<line x1="${fmt(x1)}" y1="${fmt(y1)}" x2="${fmt(x2)}" y2="${fmt(y2)}" stroke="${cut}" stroke-width="1.2" stroke-opacity="0.35"/>`,
+      `<line x1="${fmt(x1)}" y1="${fmt(y1)}" x2="${fmt(x2)}" y2="${fmt(y2)}" stroke="${cut}" stroke-width="2.4" stroke-linecap="round"/>`,
+    )
+    const tx = cx + Math.cos(a) * (outerR - 28)
+    const ty = cy + Math.sin(a) * (outerR - 28)
+    const label = String(k + 1)
+    const disambig = label === '6' || label === '9' ? '.' : ''
+    parts.push(
+      `<text x="${fmt(tx)}" y="${fmt(ty)}" text-anchor="middle" dominant-baseline="central" font-family="ui-monospace, monospace" font-size="13" font-weight="600" fill="${cut}" fill-opacity="0.7">${label}${disambig}</text>`,
     )
   }
   return parts.join('\n')
 }
 
-/** Small arc slots on the outer rim between shape stations. */
-function rimSlotPaths(
-  cx: number,
-  cy: number,
-  outerR: number,
-  copies: number,
-  cut: string,
-): string {
-  const parts: string[] = []
-  const slotR = outerR - 14
-  const slotHalf = (Math.PI * 2) / copies / 5
-  for (let i = 0; i < copies; i++) {
-    const mid = (i / copies) * Math.PI * 2 - Math.PI / 2 + Math.PI / copies
-    const a0 = mid - slotHalf
-    const a1 = mid + slotHalf
-    const x0 = cx + Math.cos(a0) * slotR
-    const y0 = cy + Math.sin(a0) * slotR
-    const x1 = cx + Math.cos(a1) * slotR
-    const y1 = cy + Math.sin(a1) * slotR
-    const large = 0
-    parts.push(
-      `<path d="M ${fmt(x0)} ${fmt(y0)} A ${fmt(slotR)} ${fmt(slotR)} 0 ${large} 1 ${fmt(x1)} ${fmt(y1)}" fill="none" stroke="${cut}" stroke-width="5" stroke-linecap="round" stroke-opacity="0.9"/>`,
-    )
-  }
-  return parts.join('\n')
+function stepLabel(shape: Contour, stepIndex: number, cut: string): string {
+  if (shape.length === 0) return ''
+  const b = contourBounds(shape)
+  const label = String(stepIndex + 1)
+  const disambig = label === '6' || label === '9' ? '.' : ''
+  return `<text x="${fmt(b.cx)}" y="${fmt(b.cy)}" text-anchor="middle" dominant-baseline="central" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="${cut}" fill-opacity="0.5">${label}${disambig}</text>`
 }
 
 /**
- * Build a Rotadraw-style disk SVG string from extracted contours.
- * Uses evenodd fill so shape paths punch holes through the plate.
+ * Build a Rotadraw disk from shaped image parts.
+ *
+ * `partContours[k]` is the filled region for step k (e.g. a hand, forearm, hair
+ * mass) — smooth closed shapes, not pixel outline scraps. Part k is placed
+ * rotated by +2πk/N so aligning notch k with a paper mark puts that part in
+ * the correct place for tracing.
  */
-export function buildDiskSvg(
-  contours: Contour[],
-  opts: Partial<DiskOptions> = {},
+export function buildDiskSvgFromParts(
+  partContours: Contour[][],
+  opts: Partial<DiskOptionsLegacy> = {},
 ): string {
-  const o: DiskOptions = { ...DEFAULT_DISK, ...opts }
+  const steps = opts.steps ?? opts.copies ?? Math.max(partContours.length, 1)
+  const o: DiskOptions = {
+    ...DEFAULT_DISK,
+    ...opts,
+    steps,
+  }
   const size = o.size
   const cx = size / 2
   const cy = size / 2
   const outerR = (size / 2) * o.outerRadius
   const hubR = (size / 2) * o.hubRadius
+  const artR = outerR * o.drawingRadius
 
-  // Pick primary contour (largest), optionally a few extras as secondary motifs
-  const primary = contours[0]
-  if (!primary || primary.length < 3) {
-    return emptyDiskSvg(o)
-  }
-
-  const bounds = contourBounds(primary)
-  const shapeMax = Math.max(bounds.w, bounds.h, 1)
-  const targetSize = outerR * o.shapeScale * 2
-  const scale = targetSize / shapeMax
+  const flat = partContours.flat()
+  if (flat.length === 0) return emptyDiskSvg(o)
+  const globalBounds = contourBounds(flat.flat())
 
   const cutPaths: string[] = []
+  const numberLabels: string[] = []
 
-  // Radial copies of primary shape — kept upright so silhouettes stay readable
-  for (let i = 0; i < o.copies; i++) {
-    const angle = (i / o.copies) * Math.PI * 2 - Math.PI / 2
-    const ox = cx + Math.cos(angle) * outerR * o.ringRadius
-    const oy = cy + Math.sin(angle) * outerR * o.ringRadius
-    const oriented = transformContour(
-      primary,
-      bounds.cx,
-      bounds.cy,
-      scale,
-      0,
-      ox,
-      oy,
+  for (let k = 0; k < o.steps; k++) {
+    const group = partContours[k] ?? []
+    if (group.length === 0) continue
+    const fitted = fitContoursToDisk(group, cx, cy, artR, globalBounds)
+    const theta = (k / o.steps) * Math.PI * 2
+    const placed = fitted.map((c) => rotateContour(c, cx, cy, theta))
+    for (const shape of placed) {
+      if (shape.length >= 3) cutPaths.push(contourToPath(shape))
+    }
+    const biggest = placed.reduce((a, b) =>
+      contourBounds(a).w * contourBounds(a).h >= contourBounds(b).w * contourBounds(b).h
+        ? a
+        : b,
     )
-    cutPaths.push(contourToPath(oriented))
+    numberLabels.push(stepLabel(biggest, k, o.cutColor))
   }
 
-  // Secondary motifs only when they are substantial (avoid noise fragments)
-  const primaryArea = Math.max(bounds.w * bounds.h, 1)
-  const secondary = contours.slice(1, 3).filter((c) => {
-    const b = contourBounds(c)
-    return (b.w * b.h) / primaryArea >= 0.18 && c.length >= 12
-  })
-  secondary.forEach((c, idx) => {
-    const b = contourBounds(c)
-    const sm = Math.max(b.w, b.h, 1)
-    const sScale = (outerR * o.shapeScale * 0.5) / sm
-    const n = Math.max(4, Math.floor(o.copies / 2))
-    for (let i = 0; i < n; i++) {
-      const angle =
-        (i / n) * Math.PI * 2 - Math.PI / 2 + (Math.PI / n) * (idx + 1) * 0.5
-      const ox = cx + Math.cos(angle) * outerR * (o.ringRadius * 0.42)
-      const oy = cy + Math.sin(angle) * outerR * (o.ringRadius * 0.42)
-      const oriented = transformContour(
-        c,
-        b.cx,
-        b.cy,
-        sScale,
-        0,
-        ox,
-        oy,
-      )
-      cutPaths.push(contourToPath(oriented))
-    }
-  })
+  if (cutPaths.length === 0) return emptyDiskSvg(o)
 
-  // Compound path: outer disk + hub hole + shape cut-outs (evenodd)
   const platePath = [
-    // Outer circle (clockwise)
     `M ${fmt(cx + outerR)} ${fmt(cy)}`,
     `A ${fmt(outerR)} ${fmt(outerR)} 0 1 1 ${fmt(cx - outerR)} ${fmt(cy)}`,
     `A ${fmt(outerR)} ${fmt(outerR)} 0 1 1 ${fmt(cx + outerR)} ${fmt(cy)}`,
     'Z',
-    // Hub hole (counter-clockwise for evenodd punch)
     `M ${fmt(cx + hubR)} ${fmt(cy)}`,
     `A ${fmt(hubR)} ${fmt(hubR)} 0 1 0 ${fmt(cx - hubR)} ${fmt(cy)}`,
     `A ${fmt(hubR)} ${fmt(hubR)} 0 1 0 ${fmt(cx + hubR)} ${fmt(cy)}`,
@@ -227,7 +208,7 @@ export function buildDiskSvg(
 
   const label =
     o.label != null && o.label.length > 0
-      ? `<text x="${fmt(cx)}" y="${fmt(cy + outerR * 0.18)}" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" letter-spacing="0.35em" fill="${o.cutColor}" fill-opacity="0.28">${escapeXml(o.label)}</text>`
+      ? `<text x="${fmt(cx)}" y="${fmt(cy + outerR * 0.14)}" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" letter-spacing="0.35em" fill="${o.cutColor}" fill-opacity="0.28">${escapeXml(o.label)}</text>`
       : ''
 
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -247,12 +228,27 @@ export function buildDiskSvg(
     <path d="${platePath}" fill="url(#plateGrad)" fill-rule="evenodd" stroke="${o.cutColor}" stroke-width="2.5"/>
   </g>
   ${decorativeRings(cx, cy, outerR, hubR, o.cutColor)}
-  ${rimIndexMarks(cx, cy, outerR, o.copies * 4, o.cutColor)}
-  ${o.rimSlots ? rimSlotPaths(cx, cy, outerR, o.copies, o.cutColor) : ''}
-  <!-- Hub ring accent -->
+  ${numberedNotches(cx, cy, outerR, o.steps, o.cutColor)}
   <circle cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(hubR + 6)}" fill="none" stroke="${o.cutColor}" stroke-width="1.5" stroke-opacity="0.4"/>
+  ${numberLabels.join('\n  ')}
   ${label}
 </svg>`
+}
+
+/**
+ * @deprecated Prefer `buildDiskSvgFromParts` with segmented filled regions.
+ * Maps each contour to its own step (truncated/padded to `steps`).
+ */
+export function buildDiskSvg(
+  contours: Contour[],
+  opts: Partial<DiskOptionsLegacy> = {},
+): string {
+  const steps = opts.steps ?? opts.copies ?? DEFAULT_DISK.steps
+  const usable = contours.filter((c) => c.length >= 3)
+  const partContours: Contour[][] = Array.from({ length: steps }, (_, k) =>
+    usable[k] ? [usable[k]] : [],
+  )
+  return buildDiskSvgFromParts(partContours, { ...opts, steps })
 }
 
 function emptyDiskSvg(o: DiskOptions): string {
